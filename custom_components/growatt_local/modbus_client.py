@@ -8,8 +8,10 @@ review; see /NOTICE.md at the repository root for details.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 
+import pymodbus
 from pymodbus.client import ModbusTcpClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,6 +30,7 @@ class GrowattModbusClient:
         self._slave_id = slave_id
         self._timeout = timeout
         self._client: ModbusTcpClient | None = None
+        self._id_kwarg: str | None = None
 
     def connect(self) -> bool:
         """Open the TCP connection. Safe to call repeatedly."""
@@ -52,31 +55,46 @@ class GrowattModbusClient:
         self._client = None
         return self.connect()
 
-    def _call(self, make_call):
-        """Invoke a pymodbus call, tolerating the slave/unit kwarg rename.
+    def _id_kwargs(self, method) -> dict[str, int] | None:
+        """Return the device-address keyword this pymodbus version expects.
 
-        pymodbus renamed the slave-address keyword between 2.x, 3.0 and 3.7;
-        rather than pin a version, try each spelling once and remember
-        nothing - the successful one is found on the first register read and
-        the loop costs nothing after that.
+        pymodbus renamed the keyword twice: ``unit`` (2.x), ``slave``
+        (3.0-3.9) and ``device_id`` (3.10+, the only one 3.13 accepts).
+        The name is read from the method signature once and cached, so the
+        configured ID is always sent. Returns None when no known keyword
+        exists - in that case the read/write is refused instead of silently
+        falling back to pymodbus's default ID 1, which would address the
+        wrong inverter on a shared bus or gateway.
         """
-        for attempt_kwargs in (
-            {"slave": self._slave_id},
-            {"unit": self._slave_id},
-            {},
-        ):
+        if self._id_kwarg is None:
             try:
-                return make_call(attempt_kwargs)
-            except TypeError:
-                continue
-        return None
+                params = inspect.signature(method).parameters
+            except (TypeError, ValueError):
+                params = {}
+            for name in ("device_id", "slave", "unit"):
+                if name in params:
+                    self._id_kwarg = name
+                    break
+            else:
+                _LOGGER.error(
+                    "Installed pymodbus %s accepts none of device_id/slave/unit; "
+                    "cannot address Modbus ID %d",
+                    getattr(pymodbus, "__version__", "?"), self._slave_id,
+                )
+                return None
+            _LOGGER.debug("pymodbus %s: addressing Modbus ID %d via '%s'",
+                          getattr(pymodbus, "__version__", "?"), self._slave_id, self._id_kwarg)
+        return {self._id_kwarg: self._slave_id}
 
     def _read(self, is_holding: bool, address: int, count: int) -> list[int] | None:
         if not self.connect():
             _LOGGER.debug("Not connected, cannot read %s @ %d", "holding" if is_holding else "input", address)
             return None
         fn = self._client.read_holding_registers if is_holding else self._client.read_input_registers
-        response = self._call(lambda kwargs: fn(address=address, count=count, **kwargs))
+        id_kwargs = self._id_kwargs(fn)
+        if id_kwargs is None:
+            return None
+        response = fn(address=address, count=count, **id_kwargs)
 
         if response is None or response.isError():
             _LOGGER.debug("Modbus read error @ %d (count=%d): %s", address, count, response)
@@ -96,9 +114,10 @@ class GrowattModbusClient:
             if not self.connect():
                 return False
 
-            response = self._call(
-                lambda kwargs: self._client.write_register(address=address, value=value, **kwargs)
-            )
+            id_kwargs = self._id_kwargs(self._client.write_register)
+            if id_kwargs is None:
+                return False
+            response = self._client.write_register(address=address, value=value, **id_kwargs)
             if response is not None and not response.isError():
                 return True
 
